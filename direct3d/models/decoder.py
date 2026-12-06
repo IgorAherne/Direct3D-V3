@@ -131,5 +131,15 @@ class PixelAttentionDecoder(nn.Module):
 
         for block in self.res_blocks:
             x = block(x, c, index, window_cache=window_cache, window_size=window_size)
-        x = self.final_layer(x)
-        return x
+        rows = getattr(self.res_blocks[0].attn1, "lean_rows", 0) if len(self.res_blocks) else 0
+        if not rows:
+            return self.final_layer(x)
+        out = None         # row by row: the norm's fp32 copies of the whole [L, patch**3, C] table never exist
+        rows = max(1024, rows // 4)
+        for start in range(0, len(x), rows):
+            part = slice(start, start + rows)
+            y = self.final_layer(x[part])
+            if out is None:
+                out = y.new_empty((len(x), *y.shape[1:]))
+            out[part] = y
+        return out

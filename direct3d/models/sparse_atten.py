@@ -52,11 +52,12 @@ def calc_window_partition(
     return fwd_indices, bwd_indices, seq_lens
 
 
-def sparse_windowed_scaled_dot_product_self_attention(qkv, window_size, partition):
+def sparse_windowed_scaled_dot_product_self_attention(qkv, window_size, partition, presorted=False):
+    """presorted: qkv's rows are already in the windows' order (row i of the table = token fwd_indices[i])."""
     fwd_indices, bwd_indices, seq_lens = partition
     H = qkv.shape[2]
     C = qkv.shape[3]
-    qkv_feats = qkv[fwd_indices]  # [M, 3, H, C]
+    qkv_feats = qkv if presorted else qkv[fwd_indices]  # [M, 3, H, C]
 
     if all(seq_len == window_size for seq_len in seq_lens):
         B = len(seq_lens)
@@ -214,6 +215,8 @@ class Attention(nn.Module):
         assert num_heads % 2 == 0, "Split-window attention requires an even number of heads"
 
     def forward(self, x, index, window_size, window_cache):
+        if getattr(self, "lean_rows", 0):
+            return self._forward_lean(x, index, window_size, window_cache, self.lean_rows)
         N = len(x)
 
         q = self.to_q(x)
@@ -249,6 +252,44 @@ class Attention(nn.Module):
         x = x.reshape(x.shape[0], -1)
         x = self.out_proj(x)
         return x
+
+    def _forward_lean(self, x, index, window_size, window_cache, rows):
+        """forward's arithmetic with the projections, rotary embedding and norms done `rows` tokens at a time,
+        each half of the heads written straight into its own packed table (no full q/k/v, no cat / stack /
+        contiguous copies), each half freed after its attention, and out_proj in rows too. Row-wise steps are
+        unchanged; a GEMM over fewer rows may round its last bit differently."""
+        n_tokens = len(x)
+        half = self.num_heads // 2
+        tables = [None, None]
+        for start in range(0, n_tokens, rows):
+            part = slice(start, start + rows)
+            h = x[part]
+            q = self.to_q(h).unflatten(-1, (self.num_heads, -1))
+            k = self.to_k(h).unflatten(-1, (self.num_heads, -1))
+            v = self.to_v(h).unflatten(-1, (self.num_heads, -1))
+            q, k = self.rope(q, k, index[part, 1:])
+            q, k = self.q_norm(q), self.k_norm(k)
+            for i, heads in enumerate((slice(0, half), slice(half, None))):
+                if tables[i] is None:
+                    tables[i] = q.new_empty((n_tokens, 3, half, q.shape[-1]))
+                rows_at = window_cache[i][1][part]          # each token's row in its windows' order
+                tables[i][rows_at] = torch.stack((q[:, heads], k[:, heads], v[:, heads]), dim=1)
+            del q, k, v
+        cache0, cache1 = window_cache
+        table0, table1 = tables
+        del tables
+        x0 = sparse_windowed_scaled_dot_product_self_attention(table0, window_size, cache0, presorted=True)
+        del table0
+        x1 = sparse_windowed_scaled_dot_product_self_attention(table1, window_size, cache1, presorted=True)
+        del table1
+        out = None
+        for start in range(0, n_tokens, rows):
+            part = slice(start, start + rows)
+            y = self.out_proj(torch.cat([x0[part], x1[part]], dim=1).reshape(len(x0[part]), -1))
+            if out is None:
+                out = y.new_empty((n_tokens, y.shape[-1]))
+            out[part] = y
+        return out
 
 
 class MLP(nn.Module):

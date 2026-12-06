@@ -294,6 +294,8 @@ class Direct3DV3Pipeline:
             with clock("load"):
                 config, denoiser = self._load_stage(
                     stage, self._index[f"shape_transformers_{stage}"], self._checkpoint, device=self.device)
+        for name, value in getattr(self, "denoiser_options", {}).items():      # e.g. host_skips
+            setattr(denoiser, name, value)
         try:
             with clock("sample"), torch.autocast("cuda", dtype=self.dtype):
                 sdf = sample_x0(
