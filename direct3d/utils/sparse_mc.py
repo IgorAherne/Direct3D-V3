@@ -3,9 +3,9 @@ import warnings
 
 import numpy as np
 import torch
-from skimage.measure._marching_cubes_lewiner_luts import CASESCLASSIC
 
 from .fill_holes import fill_holes_torch
+from .mc_cases import CASESCLASSIC
 
 
 def surface_cells(keys, sdf, resolution):

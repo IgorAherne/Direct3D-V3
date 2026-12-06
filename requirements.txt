@@ -9,7 +9,6 @@ diffusers>=0.41.0
 accelerate>=0.26
 huggingface-hub>=0.34
 safetensors
-scikit-image>=0.22,<0.27
 tqdm
 timm
 kornia
