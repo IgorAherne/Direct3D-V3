@@ -1,5 +1,7 @@
+import gc
 import json
 import math
+import time
 from os import PathLike, environ
 from pathlib import Path
 
@@ -33,7 +35,8 @@ class Direct3DV3Pipeline:
     """Generate a mesh from a reference image and aligned coarse geometry."""
 
     def __init__(
-        self, repo, *, image_encoder, torch_dtype, revision, local_files_only, stages=RESOLUTIONS, checkpoint=None
+        self, repo, *, image_encoder, torch_dtype, revision, local_files_only, stages=RESOLUTIONS, checkpoint=None,
+        lazy=False,
     ):
         from .models.image_encoder import DINOv3FeatureExtractor
 
@@ -57,9 +60,15 @@ class Direct3DV3Pipeline:
             if image_encoder is None
             else {"model_name_or_path": image_encoder}
         )
+        # lazy: each stage's network is read straight to the card at its turn and freed after it (one on the card).
+        self.lazy = lazy
+        self._index = index
+        self._checkpoint = checkpoint
         self._denoisers = {
-            stage: self._load_stage(stage, index[f"shape_transformers_{stage}"], checkpoint) for stage in stages
+            stage: (self._read_config(f"{index[f'shape_transformers_{stage}']}/config.json"), None) if lazy
+            else self._load_stage(stage, index[f"shape_transformers_{stage}"], checkpoint) for stage in stages
         }
+        self.last_stats = []
         self._encoder = DINOv3FeatureExtractor(
             **encoder_options, dtype=self.dtype, local_files_only=self.local_files_only
         )
@@ -74,6 +83,8 @@ class Direct3DV3Pipeline:
         torch_dtype=torch.float16,
         revision=None,
         local_files_only=False,
+        stages=RESOLUTIONS,
+        lazy=False,
     ):
         """Load from a Hugging Face model ID or a directory with per-stage safetensors."""
         return cls(
@@ -82,6 +93,8 @@ class Direct3DV3Pipeline:
             torch_dtype=torch_dtype,
             revision=revision,
             local_files_only=local_files_only,
+            stages=stages,
+            lazy=lazy,
         )
 
     @classmethod
@@ -141,14 +154,15 @@ class Direct3DV3Pipeline:
             return {"model_name_or_path": self.repo, "subfolder": model[2:], "revision": self.revision}
         return {"model_name_or_path": model}
 
-    def _load_stage(self, resolution, folder, checkpoint):
+    def _load_stage(self, resolution, folder, checkpoint, device="cpu"):
         from .models.checkpoint import load_denoiser
 
         config = self._read_config(f"{folder}/config.json")
         if config["resolution"] != resolution:
             raise ValueError(f"Expected the {resolution} stage config in {folder}.")
         path = checkpoint or self._model_file(f"{folder}/model.safetensors")
-        return config, load_denoiser(path, config["denoiser"], self.dtype, allow_wrapped=checkpoint is not None)
+        return config, load_denoiser(path, config["denoiser"], self.dtype, allow_wrapped=checkpoint is not None,
+                                     device=device)
 
     def to(self, device):
         """Move all geometry models to the selected CUDA device."""
@@ -158,7 +172,8 @@ class Direct3DV3Pipeline:
         if device.index is None:
             device = torch.device("cuda", torch.cuda.current_device())
         for _, denoiser in self._denoisers.values():
-            denoiser.to(device)
+            if denoiser is not None:
+                denoiser.to(device)
         self.device = device
         return self
 
@@ -195,8 +210,15 @@ class Direct3DV3Pipeline:
         target_faces: int | None = DEFAULT_TARGET_FACES,
         background_removed: bool = False,
         on_sampling_step=None,
+        start_resolution: int | None = None,
+        keep_frame: bool = False,
+        shrink: bool = True,
     ) -> trimesh.Trimesh:
-        """Generate a mesh. on_sampling_step(stage, completed, total) reports diffusion progress."""
+        """Generate a mesh. on_sampling_step(stage, completed, total) reports diffusion progress.
+        start_resolution: the first stage run (later stages only refine the given mesh further).
+        keep_frame: the result in the given mesh's own frame (upstream returns the last stage's grid frame,
+        [-0.5, 0.5] about the mesh's centre). shrink: upstream's shrink-to-fit under max_tokens (else raise).
+        Each stage's figures land in self.last_stats."""
         if coarse_mesh is None:
             raise ValueError("Provide a coarse mesh aligned with the reference image.")
         if resolution not in self._stages:
@@ -220,9 +242,13 @@ class Direct3DV3Pipeline:
             vertices = torch.tensor(mesh.vertices, dtype=torch.float32, device=self.device)
             faces = torch.tensor(mesh.faces, dtype=torch.int32, device=self.device)
             generator = torch.Generator(device=self.device).manual_seed(seed)
+            self.last_stats = []
+            center, factor = torch.zeros(3, device=self.device), torch.ones((), device=self.device)
             for stage in self._stages:
                 if stage > resolution:
                     break
+                if start_resolution is not None and stage < start_resolution:
+                    continue
                 sampling = self._denoisers[stage][0]["sampling"].copy()
                 if stage in steps:
                     sampling["steps"] = steps[stage]
@@ -232,29 +258,83 @@ class Direct3DV3Pipeline:
                     sampling["clamp_range"] = clamp_range
                 if on_sampling_step is not None:
                     on_sampling_step(stage, 0, sampling["steps"])
-                vertices, faces = self._generate_stage(
-                    vertices, faces, pixels, stage, sampling, generator, mc_threshold, max_tokens, on_sampling_step
+                vertices, faces, (c, f) = self._generate_stage(
+                    vertices, faces, pixels, stage, sampling, generator, mc_threshold, max_tokens, on_sampling_step,
+                    shrink,
                 )
+                # grid = (input - center) * factor composes with this stage's own (x - c) * f
+                center, factor = center + c / factor, factor * f
+            if keep_frame:
+                vertices = vertices / factor + center
             return export_mesh(vertices, faces, target_faces)
 
-    def _generate_stage(self, vertices, faces, pixels, stage, sampling, generator, threshold, max_tokens, on_sampling_step):
+    def _generate_stage(self, vertices, faces, pixels, stage, sampling, generator, threshold, max_tokens, on_sampling_step,
+                        shrink=True):
         from .utils.sparse_mc import sparse_mc_infer
         from .utils.voxelization import mesh_patches
 
+        stats = {"stage": stage}
+        clock = _Clock(stats, self.device)
         config, denoiser = self._denoisers[stage]
         patch_size = config["denoiser"]["patch_size"]
-        coords = mesh_patches(vertices, faces, stage, patch_size, max_tokens)
-        self._encoder.to(self.device)
+        with clock("voxelize"):
+            coords, frame = mesh_patches(vertices, faces, stage, patch_size, max_tokens, shrink=shrink)
+        stats["tokens"] = len(coords)
+        stats["scale"] = float(frame[1])
+        del vertices, faces
+        with clock("encode"):
+            self._encoder.to(self.device)
+            try:
+                with torch.autocast("cuda", dtype=self.dtype):
+                    context = self._encoder(pixels, config["image_size"])
+            finally:
+                self._encoder.cpu()
+                torch.cuda.empty_cache()
+        if denoiser is None:
+            with clock("load"):
+                config, denoiser = self._load_stage(
+                    stage, self._index[f"shape_transformers_{stage}"], self._checkpoint, device=self.device)
         try:
-            with torch.autocast("cuda", dtype=self.dtype):
-                context = self._encoder(pixels, config["image_size"])
+            with clock("sample"), torch.autocast("cuda", dtype=self.dtype):
+                sdf = sample_x0(
+                    denoiser, coords.int(), context, generator, patch_size=patch_size, resolution=stage,
+                    on_sampling_step=on_sampling_step, **sampling
+                )
         finally:
-            self._encoder.cpu()
-        with torch.autocast("cuda", dtype=self.dtype):
-            sdf = sample_x0(
-                denoiser, coords.int(), context, generator, patch_size=patch_size, resolution=stage,
-                on_sampling_step=on_sampling_step, **sampling
-            )
+            if self.lazy:
+                del denoiser
+                gc.collect()
+                torch.cuda.empty_cache()
+        del context
         if threshold is None:
             threshold = config["mc_threshold"]
-        return sparse_mc_infer(sdf.float(), coords[:, 1:], stage, patch_size, mc_threshold=threshold)
+        with clock("mc"):
+            vertices, faces = sparse_mc_infer(sdf.float(), coords[:, 1:], stage, patch_size, mc_threshold=threshold)
+        stats["faces"] = len(faces)
+        self.last_stats.append(stats)
+        return vertices, faces, frame
+
+
+class _Clock:
+    """Times named phases of a stage into `stats` (seconds, after a device sync) with the card's peak memory."""
+
+    def __init__(self, stats, device):
+        self.stats, self.device = stats, device
+
+    def __call__(self, name):
+        clock = self
+
+        class _Phase:
+            def __enter__(self):
+                torch.cuda.synchronize(clock.device)
+                torch.cuda.reset_peak_memory_stats(clock.device)
+                self.t = time.perf_counter()
+
+            def __exit__(self, *exc):
+                torch.cuda.synchronize(clock.device)
+                clock.stats[f"{name}_s"] = round(time.perf_counter() - self.t, 2)
+                clock.stats[f"{name}_alloc_mib"] = torch.cuda.max_memory_allocated(clock.device) >> 20
+                clock.stats[f"{name}_reserved_mib"] = torch.cuda.max_memory_reserved(clock.device) >> 20
+                return False
+
+        return _Phase()
