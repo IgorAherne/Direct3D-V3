@@ -1,8 +1,9 @@
 import math
 
-import flash_attn
 import torch
 from torch import nn
+
+from . import attention_kernels
 
 
 def sparse_scaled_dot_product_attention(q, kv, layout, layout_kv=None):
@@ -19,7 +20,7 @@ def sparse_scaled_dot_product_attention(q, kv, layout, layout_kv=None):
     cu_seqlens_kv = (
         torch.cat([torch.tensor([0]), torch.cumsum(torch.tensor(kv_seqlen), dim=0)]).int().to(device)
     )
-    out = flash_attn.flash_attn_varlen_kvpacked_func(
+    out = attention_kernels.cross(
         q, kv, cu_seqlens_q, cu_seqlens_kv, max(q_seqlen), max(kv_seqlen)
     )
     return out.reshape(q.shape[0], -1)
@@ -63,7 +64,7 @@ def sparse_windowed_scaled_dot_product_self_attention(qkv, window_size, partitio
         B = len(seq_lens)
         N = window_size
         qkv_feats = qkv_feats.reshape(B, N, 3, H, C)
-        out = flash_attn.flash_attn_qkvpacked_func(qkv_feats)  # [B, N, H, C]
+        out = attention_kernels.windows(qkv_feats)  # [B, N, H, C]
         out = out.reshape(B * N, H, C)  # [M, H, C]
     else:
         cu_seqlens = (
@@ -71,7 +72,7 @@ def sparse_windowed_scaled_dot_product_self_attention(qkv, window_size, partitio
             .to(qkv.device)
             .int()
         )
-        out = flash_attn.flash_attn_varlen_qkvpacked_func(qkv_feats, cu_seqlens, max(seq_lens))  # [M, H, C]
+        out = attention_kernels.windows_varlen(qkv_feats, cu_seqlens, max(seq_lens))  # [M, H, C]
 
     out = out[bwd_indices]  # [T, H, C]
 
@@ -196,10 +197,6 @@ class Attention(nn.Module):
         self.num_heads = num_heads
         assert self.dim % num_heads == 0, "dim should be divisible by num_heads"
         self.head_dim = self.dim // num_heads
-        # This assertion is aligned with flash attention
-        assert self.head_dim % 8 == 0 and self.head_dim <= 128, (
-            "Only support head_dim <= 128 and divisible by 8"
-        )
 
         self.to_q = nn.Linear(dim, dim, bias=qkv_bias)
         self.to_k = nn.Linear(dim, dim, bias=qkv_bias)
