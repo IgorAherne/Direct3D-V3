@@ -4,6 +4,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from . import lean
 from .decoder import DecoderFinalLayer, PixelAttentionDecoder
 from .sparse_atten import MLP, Attention, CrossAttention, calc_window_partition
 
@@ -128,9 +129,6 @@ class SparseDiTBlock(nn.Module):
         window_size=None,
         window_cache=None,
     ):
-        rows = getattr(self, "lean_rows", 0)
-        if rows and len(layout) == 1:
-            return self._forward_lean(x, c, text_states, index, skip_value, window_size, window_cache, rows)
         if self.skip_linear is not None:
             cat = torch.cat([skip_value, x], dim=-1)
             x = self.skip_linear(cat)
@@ -173,49 +171,6 @@ class SparseDiTBlock(nn.Module):
 
         x = x + new_mlp_out
         return x
-
-    def _forward_lean(self, x, c, text_states, index, skip_value, window_size, window_cache, rows):
-        """forward for one sequence with everything but the self-attention done `rows` tokens at a time (the
-        attention's own projections too: Attention.lean_rows), so no [N, 4 x width] or several [N, width]
-        temporaries live at once. Row-wise steps are unchanged; a GEMM over fewer rows may round differently."""
-        n_tokens = len(x)
-        if self.skip_linear is not None:
-            joined = None
-            for start in range(0, n_tokens, rows):
-                part = slice(start, start + rows)
-                y = self.skip_norm(self.skip_linear(torch.cat([skip_value[part], x[part]], dim=-1)))
-                if joined is None:
-                    joined = y.new_empty((n_tokens, y.shape[-1]))
-                joined[part] = y
-            x = joined
-            del skip_value
-        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
-            self.adaLN_modulation(c).squeeze(1).chunk(6, dim=1)
-        )
-        h = None
-        for start in range(0, n_tokens, rows):
-            part = slice(start, start + rows)
-            y = self.norm1(x[part]) * (1 + scale_msa[0:1]) + shift_msa[0:1]
-            if h is None:
-                h = y.new_empty((n_tokens, y.shape[-1]))
-            h[part] = y
-        self.attn1.lean_rows = rows
-        try:
-            attn_out = self.attn1(h, index, window_size=window_size, window_cache=window_cache)
-        finally:
-            self.attn1.lean_rows = 0
-        del h
-        out = None
-        for start in range(0, n_tokens, rows):
-            part = slice(start, start + rows)
-            y = x[part] + attn_out[part] * gate_msa[0:1]
-            y = y + self.attn2(self.norm2(y), text_states, [slice(0, len(y))])
-            m = self.norm3(y) * (1 + scale_mlp[0:1]) + shift_mlp[0:1]
-            y = y + self.mlp(m) * gate_mlp[0:1]
-            if out is None:
-                out = y.new_empty((n_tokens, y.shape[-1]))
-            out[part] = y
-        return out
 
 
 class CamDecoder(nn.Module):
@@ -306,12 +261,10 @@ class SparseDiT(nn.Module):
     def forward(self, x, index, layout, t, cond: torch.Tensor, *, return_camera=False):
         if return_camera and self.cam_decoder is None:
             raise ValueError("Camera prediction requires a checkpoint with a configured camera head.")
+        rows = getattr(self, "lean_rows", 0)
+        if rows and len(layout) == 1 and not return_camera:
+            return lean.forward(self, x, index, t, cond, rows, getattr(self, "host_buffer", None))
         x, t = x.to(cond.dtype), t.to(cond.dtype)
-        rows = getattr(self, "lean_rows", 0)       # the blocks' and the decoder's attention row by row
-        for block in self.blocks:
-            block.lean_rows = rows
-        for block in self.decoder.res_blocks:
-            block.attn1.lean_rows = rows
 
         t = self.t_embedder(t * self.time_factor)
         s = self.x_embedder(x)
@@ -319,13 +272,8 @@ class SparseDiT(nn.Module):
         window0 = calc_window_partition(index, self.window_size, 0)
         window1 = calc_window_partition(index, self.window_size, self.shift_window)
         skip_value_list = []
-        host = getattr(self, "host_skips", False)
-        if host:
-            pool = self._host_skip_pool(s)
         for layer, block in enumerate(self.blocks):
             skip_value = None if layer <= self.depth // 2 else skip_value_list.pop()
-            if host and skip_value is not None:
-                skip_value = skip_value.to(s.device, non_blocking=True)
             s = block(
                 s,
                 c,
@@ -337,27 +285,12 @@ class SparseDiT(nn.Module):
                 window_cache=(window0, window1),
             )
             if layer < self.depth // 2:
-                if host:
-                    # the copy waits for nothing else; the block that overwrites `s` comes after it on the stream
-                    skip_value_list.append(pool[layer].copy_(s, non_blocking=True))
-                else:
-                    skip_value_list.append(s)
+                skip_value_list.append(s)
         x = x.reshape(-1, self.patch_size**3, self.in_channels)
         x = self.decoder(x, s, index, window_cache=(window0, window1), window_size=self.window_size).squeeze(
             -1
         )
         sdf = x.clamp(-1.0, 1.0)
-        if host:
-            torch.cuda.current_stream(s.device).synchronize()      # the pinned pool is reused next forward
         if return_camera:
             return sdf, self.cam_decoder(self.cam_token, s, cond, layout)
         return sdf
-
-    def _host_skip_pool(self, s):
-        """Pinned host tables for the skip values (host_skips = True): the eight [N, width] skips leave the card
-        (bit-identical, at the cost of copies). Kept between forwards of the same token count."""
-        pool = getattr(self, "_skip_pool", None)
-        if pool is None or pool[0].shape != s.shape or pool[0].dtype != s.dtype:
-            pool = [torch.empty(s.shape, dtype=s.dtype, pin_memory=True) for _ in range(self.depth // 2)]
-            self._skip_pool = pool
-        return pool
