@@ -12,7 +12,9 @@ blocks, its final layer on max(1024, rows // 4)), so every value is rounded as t
 
 Work the plain forward repeats is done once, with the same bits: the cross-attention's keys and values of the picture
 context once a block (not once a row block), and none at all for the sampler's unconditional branch, whose context
-of zeros makes the cross-attention a constant (`_cross`).
+of zeros makes the cross-attention a constant (`_cross`); the decoder's modulation once a row (`Modulation`, made by
+`prepare`), where the plain one makes it whole in both passes. And the norms run without fp32 copies: the blocks'
+through PyTorch's kernel on the fp16 rows (`_norm`), the decoder's 8-wide ones through narrow_norm's kernel.
 
 At its peak (the attention's projections) the card holds the token table and both halves' tables: about 13 KiB a
 token beside the sampler's own [N, 512] tables and a few hundred MiB of row-block temporaries, against the plain
@@ -20,12 +22,15 @@ forward's ~30 KiB.
 """
 
 import torch
+import torch.nn.functional as F
 
+from . import narrow_norm
 from .sparse_atten import (calc_window_partition, sparse_scaled_dot_product_attention,
                            sparse_windowed_scaled_dot_product_self_attention)
 
 DECODER_ROWS = 1024         # the decoder's per-patch blocks (PixelAttentionBlock's chunk_size)
 ROW_WISE_ROWS = 4096        # rows a time through the attention's rotary embedding and norms (no GEMM: any count)
+SPLIT_ROWS = 16             # fewer rows than this take the decoder's modulation whole (a GEMV kernel of other bits)
 
 
 def host_bytes(config, tokens):
@@ -81,19 +86,29 @@ def _block(block, s, c, text, index, skip, windows, window_size, rows):
     n_tokens = len(s)
     if block.skip_linear is not None:
         for part in _parts(0, n_tokens, rows):
-            s[part] = block.skip_norm(block.skip_linear(torch.cat([skip[part].to(s.device, non_blocking=True),
+            s[part] = _norm(block.skip_norm, block.skip_linear(torch.cat([skip[part].to(s.device, non_blocking=True),
                                                                    s[part]], dim=-1)))
     shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
         block.adaLN_modulation(c).squeeze(1).chunk(6, dim=1)
     )
-    halves = _attention(block.attn1, lambda part: block.norm1(s[part]) * (1 + scale_msa[0:1]) + shift_msa[0:1],
+    halves = _attention(block.attn1, lambda part: _norm(block.norm1, s[part]) * (1 + scale_msa[0:1]) + shift_msa[0:1],
                         n_tokens, index, windows, window_size, rows)
     context = None if text is None else _context(block.attn2, text)
     for part in _parts(0, n_tokens, rows):
         y = s[part] + _attended(block.attn1, halves, windows, part) * gate_msa[0:1]
-        y = y + _cross(block.attn2, block.norm2(y), context)
-        m = block.norm3(y) * (1 + scale_mlp[0:1]) + shift_mlp[0:1]
+        y = y + _cross(block.attn2, _norm(block.norm2, y), context)
+        m = _norm(block.norm3, y) * (1 + scale_mlp[0:1]) + shift_mlp[0:1]
         s[part] = y + _mlp(block.mlp, m) * gate_mlp[0:1]
+
+
+def _norm(norm, x):
+    """The model's LayerNorm `norm` (x copied to fp32, normed, cast back) as PyTorch's kernel on the fp16 rows and
+    weights themselves: it widens each value to fp32 as it reads it and rounds the fp32 answer as it writes it, the
+    same arithmetic without the two copies."""
+    if x.dtype != torch.float16 or (norm.weight is not None and norm.weight.dtype != torch.float16):
+        return norm(x)
+    with torch.autocast("cuda", enabled=False):         # (autocast would make the copies again)
+        return F.layer_norm(x, norm.normalized_shape, norm.weight, norm.bias, norm.eps)
 
 
 def _context(attn, text):
@@ -184,7 +199,8 @@ def _decoder(decoder, x, dtype, y, index, windows, window_size, rows, state):
             group = value.new_empty((min(final_rows, n_tokens - part.start), *value.shape[1:]))
         group[at:at + len(value)] = value
         if at + len(value) == len(group):
-            result = decoder.final_layer(group)
+            final = decoder.final_layer
+            result = final.linear(narrow_norm.layer_norm(final.norm_final, group))
             if out is None:
                 out = result.new_empty((n_tokens, *result.shape[1:]))
             begin = part.start - at
@@ -204,9 +220,8 @@ def _pixel_block(block, read, write, y, index, windows, window_size, rows):
     def compact(part):
         table = None
         for sub in _parts(part.start, part.stop, DECODER_ROWS):
-            scale_shift = block.adaLN_modulation(y[sub]).reshape(-1, patches, 6, block.channels)
-            shift, scale = scale_shift[:, :, 0], scale_shift[:, :, 1]
-            normalized = (1 + scale) * block.norm1(read(sub)) + shift
+            shift, scale = _modulation(block, y[sub], 0)
+            normalized = (1 + scale) * narrow_norm.layer_norm(block.norm1, read(sub)) + shift
             rows_out = block.compact_proj(normalized.flatten(1))
             if table is None:
                 table = rows_out.new_empty((part.stop - part.start, rows_out.shape[-1]))
@@ -217,8 +232,59 @@ def _pixel_block(block, read, write, y, index, windows, window_size, rows):
     for part in _parts(0, n_tokens, rows):
         attended = _attended(block.attn1, halves, windows, part)
         for sub in _parts(part.start, part.stop, DECODER_ROWS):
-            modulation = block.adaLN_modulation(y[sub]).reshape(-1, patches, 6, block.channels)
-            gate, shift, scale, mlp_gate = modulation[:, :, 2:].unbind(dim=2)
+            gate, shift, scale, mlp_gate = _modulation(block, y[sub], 1)
             unprojected = block.compact_unproj(attended[sub.start - part.start:sub.stop - part.start])
             residual = read(sub) + gate * unprojected.reshape(-1, patches, block.channels)
-            write(sub, residual + mlp_gate * block.mlp((1 + scale) * block.norm2(residual) + shift))
+            normed = narrow_norm.layer_norm(block.norm2, residual)
+            write(sub, residual + mlp_gate * block.mlp((1 + scale) * normed + shift))
+
+
+def prepare(model):
+    """The forward's own forms of the model's layers, made once after loading (the same bits through either
+    forward): the decoder's modulations in their two column groups (`Modulation`)."""
+    for block in model.decoder.res_blocks:
+        if not isinstance(block.adaLN_modulation, Modulation):
+            block.adaLN_modulation = Modulation(block.adaLN_modulation, block.patch_size**3, block.channels)
+    return model
+
+
+class Modulation(torch.nn.Module):
+    """A pixel block's adaLN modulation (SiLU, then a linear to [patches, 6, channels]) with the linear's outputs
+    reordered into two groups: shift and scale, which the compact pass reads, then gate, shift, scale and the MLP's
+    gate, which the second pass reads - each group a GEMM of its own instead of the whole one twice. Its forward gives
+    the original order."""
+
+    def __init__(self, sequential, patches, channels):
+        super().__init__()
+        linear = sequential[1]
+        self.patches, self.channels = patches, channels
+        order = torch.arange(patches * 6 * channels, device=linear.weight.device).view(patches, 6, channels)
+        order = torch.cat([order[:, :2].reshape(-1), order[:, 2:].reshape(-1)])
+        self.register_buffer("weight", linear.weight.detach()[order].contiguous())
+        self.register_buffer("bias", linear.bias.detach()[order].contiguous())
+        self.cut = patches * 2 * channels
+
+    def group(self, y, which):
+        """The modulation's group `which` (0: shift, scale; 1: gate, shift, scale, MLP gate), [rows, patches, k,
+        channels] unbound along k."""
+        h = F.silu(y)
+        columns = slice(0, self.cut) if which == 0 else slice(self.cut, None)
+        if len(y) < SPLIT_ROWS:
+            out = F.linear(h, self.weight, self.bias)[:, columns]
+        else:
+            out = F.linear(h, self.weight[columns], self.bias[columns])
+        return out.reshape(len(y), self.patches, -1, self.channels).unbind(dim=2)
+
+    def forward(self, y):
+        whole = F.linear(F.silu(y), self.weight, self.bias)
+        first = whole[:, :self.cut].reshape(len(y), self.patches, 2, self.channels)
+        rest = whole[:, self.cut:].reshape(len(y), self.patches, 4, self.channels)
+        return torch.cat([first, rest], dim=2).reshape(len(y), -1)
+
+
+def _modulation(block, y, which):
+    """A pixel block's modulation group `which` of rows y (Modulation.group), whether `prepare` ran or not."""
+    if isinstance(block.adaLN_modulation, Modulation):
+        return block.adaLN_modulation.group(y, which)
+    whole = block.adaLN_modulation(y).reshape(len(y), block.patch_size**3, 6, block.channels)
+    return (whole[:, :, :2] if which == 0 else whole[:, :, 2:]).unbind(dim=2)
