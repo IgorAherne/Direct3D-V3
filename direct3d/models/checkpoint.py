@@ -14,9 +14,11 @@ def dequantize_w8g32(q, s, dtype):
     return w.view(out_f, in_f).to(dtype)
 
 
-def load_denoiser(path, config, dtype, *, allow_wrapped=False, device="cpu"):
+def load_denoiser(path, config, dtype, *, allow_wrapped=False, device="cpu", w8g32_linear=None):
     """The stage's SparseDiT in `dtype` on `device`, read tensor by tensor (an fp32 or w8g32 file never sits in
-    RAM whole)."""
+    RAM whole). `w8g32_linear(name, q, s, bias)`, where given, may build a linear layer the file holds in w8g32 from
+    that int8 form (q, s and the bias in `dtype` on `device`): the module it returns takes the layer's place, None
+    loads the layer in `dtype`."""
     with torch.device("meta"):
         model = SparseDiT(**config)
     keys = model.state_dict().keys()
@@ -34,15 +36,31 @@ def load_denoiser(path, config, dtype, *, allow_wrapped=False, device="cpu"):
                     break
             else:
                 raise ValueError(f"Checkpoint {path} does not match the configured SparseDiT parameters.")
-        tensors = {}
+        def read(name):
+            # cast before the copy: no fp32 blocks on the card to fragment its pool
+            return archive.get_tensor(name).to(dtype).to(device)
+
+        tensors, built = {}, {}
         for key in keys:
             name = prefix + key
+            layer = key.rpartition(".")[0]
+            if layer in built:                  # the bias of a layer built from its int8 form
+                continue
             if compressed and name + ".q8" in raw:
                 q, s = archive.get_tensor(name + ".q8").to(device), archive.get_tensor(name + ".s").to(device)
-                tensors[key] = dequantize_w8g32(q, s, dtype)
-                del q, s
+                made = None
+                if w8g32_linear is not None and key.endswith(".weight"):
+                    bias = prefix + layer + ".bias"
+                    made = w8g32_linear(layer, q, s, read(bias) if bias in raw else None)
+                if made is not None:
+                    built[layer] = made
+                else:
+                    tensors[key] = dequantize_w8g32(q, s, dtype)
+                del q, s, made
             else:
-                # cast before the copy: no fp32 blocks on the card to fragment its pool
-                tensors[key] = archive.get_tensor(name).to(dtype).to(device)
+                tensors[key] = read(name)
+    for layer, made in built.items():
+        model.set_submodule(layer, made)
+        tensors.update({f"{layer}.{key}": value for key, value in made.state_dict().items()})
     model.load_state_dict(tensors, assign=True, strict=True)
     return model.eval()
