@@ -10,6 +10,10 @@ blocks, its final layer on max(1024, rows // 4)), so every value is rounded as t
 - the eight skips wait in `host` (page-locked RAM) and come back block by block; the decoder's per-pixel state
   between its two layers waits there too (the skips are spent by then), and its input is made again where needed.
 
+Work the plain forward repeats is done once, with the same bits: the cross-attention's keys and values of the picture
+context once a block (not once a row block), and none at all for the sampler's unconditional branch, whose context
+of zeros makes the cross-attention a constant (`_cross`).
+
 At its peak (the attention's projections) the card holds the token table and both halves' tables: about 13 KiB a
 token beside the sampler's own [N, 512] tables and a few hundred MiB of row-block temporaries, against the plain
 forward's ~30 KiB.
@@ -17,7 +21,8 @@ forward's ~30 KiB.
 
 import torch
 
-from .sparse_atten import calc_window_partition, sparse_windowed_scaled_dot_product_self_attention
+from .sparse_atten import (calc_window_partition, sparse_scaled_dot_product_attention,
+                           sparse_windowed_scaled_dot_product_self_attention)
 
 DECODER_ROWS = 1024         # the decoder's per-patch blocks (PixelAttentionBlock's chunk_size)
 ROW_WISE_ROWS = 4096        # rows a time through the attention's rotary embedding and norms (no GEMM: any count)
@@ -42,13 +47,16 @@ def forward(model, x, index, t, cond, rows, host=None):
                calc_window_partition(index, model.window_size, model.shift_window))
     half = model.depth // 2
     width, kept = s.shape[-1], s.dtype         # (`dtype` is the inputs' cast; autocast makes the tables fp16)
+    # The sampler's unconditional branch, a context of zeros: values without a bias are zeros, so the cross-attention
+    # gives out_proj's answer to zeros (`_cross`). One sync, at the start where the window partitions sync anyway.
+    zeros = all(block.attn2.to_v.bias is None for block in model.blocks) and not bool(cond.any())
     if host is not None:
         skips = host[:2 * half * n_tokens * width].view(kept).view(half, n_tokens, width)
     else:
         skips = torch.empty((half, n_tokens, width), dtype=kept, device=device)
     for layer, block in enumerate(model.blocks):
         skip = skips[model.depth - 1 - layer] if layer > half else None
-        _block(block, s, c, cond, index, skip, windows, model.window_size, rows)
+        _block(block, s, c, None if zeros else cond, index, skip, windows, model.window_size, rows)
         if layer < half:
             skips[layer].copy_(s, non_blocking=True)     # queued before the next block overwrites `s`
     del skips
@@ -80,11 +88,30 @@ def _block(block, s, c, text, index, skip, windows, window_size, rows):
     )
     halves = _attention(block.attn1, lambda part: block.norm1(s[part]) * (1 + scale_msa[0:1]) + shift_msa[0:1],
                         n_tokens, index, windows, window_size, rows)
+    context = None if text is None else _context(block.attn2, text)
     for part in _parts(0, n_tokens, rows):
         y = s[part] + _attended(block.attn1, halves, windows, part) * gate_msa[0:1]
-        y = y + block.attn2(block.norm2(y), text, [slice(0, len(y))])
+        y = y + _cross(block.attn2, block.norm2(y), context)
         m = block.norm3(y) * (1 + scale_mlp[0:1]) + shift_mlp[0:1]
         s[part] = y + _mlp(block.mlp, m) * gate_mlp[0:1]
+
+
+def _context(attn, text):
+    """The cross-attention's keys and values of the picture context `text` [1, T, C], [1, T, 2, heads, head_dim]:
+    made once a block, where CrossAttention.forward makes them again for every row block."""
+    k = attn.k_norm(attn.to_k(text).unflatten(-1, (attn.num_heads, attn.head_dim)))
+    v = attn.to_v(text).unflatten(-1, (attn.num_heads, attn.head_dim))
+    return torch.stack([k, v], dim=-3)
+
+
+def _cross(attn, x, context):
+    """CrossAttention.forward on the rows `x` against `context` (_context's), or against a context of zeros (None):
+    its values are zeros, so is what it attends to, and out_proj answers zeros."""
+    if context is None:
+        return attn.out_proj(x.new_zeros((1, x.shape[-1])))
+    q = attn.q_norm(attn.to_q(x).reshape(len(x), attn.num_heads, attn.head_dim))
+    attended = sparse_scaled_dot_product_attention(q, context, [slice(0, len(x))])
+    return attn.out_proj(attended.reshape(len(x), -1))
 
 
 def _mlp(mlp, x):
