@@ -29,8 +29,10 @@ def surface_cells(keys, sdf, resolution):
     return torch.cat(cells), torch.cat(cases)
 
 
-def get_mesh(sparse_sdf, keys, voxel_size):
-    # Every table is let go as soon as it is spent.
+def get_mesh(sparse_sdf, keys, voxel_size, card=None):
+    """The surface's vertices (on `card`, else where the tables are) and faces (where the tables are). The tables go
+    where `keys` and `sparse_sdf` are; the vertices' arithmetic is done on `card` whatever they are, so the answer has
+    the same bits wherever the tables were. Every table is let go as soon as it is spent."""
     cubes, case_ids = surface_cells(keys, sparse_sdf, voxel_size)
     device = keys.device
     if not len(cubes):
@@ -58,11 +60,14 @@ def get_mesh(sparse_sdf, keys, voxel_size):
     del pair_keys
     a, b = unique // n, unique % n
 
+    card = device if card is None else card
+
     def positions(indices):
         k = keys[indices]
-        return torch.stack((k // voxel_size**2, k // voxel_size % voxel_size, k % voxel_size), 1).float()
+        return torch.stack((k // voxel_size**2, k // voxel_size % voxel_size, k % voxel_size), 1).float().to(card)
 
-    t = sparse_sdf[a] / (sparse_sdf[a] - sparse_sdf[b])
+    at_a, at_b = sparse_sdf[a].to(card), sparse_sdf[b].to(card)
+    t = at_a / (at_a - at_b)
     vertices = torch.lerp(positions(a), positions(b), t[:, None])
     return vertices / (voxel_size - 1) - 0.5, faces.reshape(-1, 3)
 
@@ -88,9 +93,15 @@ def _sorted_samples(keys, valid, slab):
     return sorted_keys, order
 
 
-def sparse_mc_infer(latent_sdf, latent_index, voxel_size, patch_size, mc_threshold):
+def sparse_mc_infer(latent_sdf, latent_index, voxel_size, patch_size, mc_threshold, tables=None):
+    """The surface of the sparse field: vertices [V, 3] and faces [F, 3] on the field's device. `tables`: a device for
+    the integer tables (samples, cells, edges, the hole filling's), e.g. "cpu" where the card has no room for them,
+    which go with the face count: the same surface, bit for bit."""
     if len(latent_index) == 0:
         raise ValueError("The sparse SDF is empty.")
+    card = latent_sdf.device
+    if tables is not None:
+        latent_sdf, latent_index = latent_sdf.to(tables), latent_index.to(tables)
     origins = latent_index.long() * patch_size
     i = torch.arange(patch_size**3, device=latent_sdf.device)
     offsets = (i // patch_size**2, i // patch_size % patch_size, i % patch_size)
@@ -108,10 +119,12 @@ def sparse_mc_infer(latent_sdf, latent_index, voxel_size, patch_size, mc_thresho
         raise ValueError("No SDF samples fall inside the voxel grid.")
     sdf = latent_sdf.reshape_as(valid)[valid][order] - mc_threshold
     del valid, order, latent_sdf         # (the caller may hand over its only reference to latent_sdf)
-    vertices, faces = get_mesh(sdf, keys, voxel_size)
+    vertices, faces = get_mesh(sdf, keys, voxel_size, card)
     del sdf, keys
     try:
         faces = fill_holes_torch(vertices, faces)
+    except torch.OutOfMemoryError:
+        raise                           # (the caller's to handle: a surface without its holes filled is another)
     except RuntimeError as error:
         warnings.warn(f"Hole filling failed: {error}", RuntimeWarning, stacklevel=2)
-    return vertices, faces
+    return vertices, faces.to(card)
