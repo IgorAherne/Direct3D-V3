@@ -6,6 +6,10 @@ import torch
 
 from .fill_holes import fill_holes_torch
 from .mc_cases import CASESCLASSIC
+from .unique import unique as unique_values
+
+CELLS_PER_BLOCK = 1 << 20       # surface cells turned into edge keys at a time
+SAMPLES_PER_SORT = 1 << 22      # samples sorted at a time (whole x slabs)
 
 
 def surface_cells(keys, sdf, resolution):
@@ -25,7 +29,9 @@ def surface_cells(keys, sdf, resolution):
     return torch.cat(cells), torch.cat(cases)
 
 
-def get_mesh(sparse_sdf, keys, cubes, case_ids, voxel_size):
+def get_mesh(sparse_sdf, keys, voxel_size):
+    # Every table is let go as soon as it is spent.
+    cubes, case_ids = surface_cells(keys, sparse_sdf, voxel_size)
     device = keys.device
     if not len(cubes):
         raise ValueError("No surface crosses the requested marching cubes threshold.")
@@ -36,14 +42,20 @@ def get_mesh(sparse_sdf, keys, cubes, case_ids, voxel_size):
         [[0, 1], [1, 2], [2, 3], [3, 0], [4, 5], [5, 6], [6, 7], [7, 4], [0, 4], [1, 5], [2, 6], [3, 7]],
         device=device,
     )
-    rows = table[case_ids]
-    owners, slots = (rows >= 0).nonzero(as_tuple=True)
-    ends = edges[rows[owners, slots].long()]
-    ends = cubes[owners[:, None], ends]
-    # Pack each undirected sample pair into one integer to deduplicate shared edges.
+    # Pack each undirected sample pair into one integer to deduplicate shared edges (cells a block at a time: the
+    # same keys in the same order as all cells at once).
     n = len(keys)
-    pair_keys = ends.amin(1) * n + ends.amax(1)
-    unique, faces = torch.unique(pair_keys, return_inverse=True)
+    pair_keys = []
+    for start in range(0, len(cubes), CELLS_PER_BLOCK):
+        rows = table[case_ids[start:start + CELLS_PER_BLOCK]]
+        owners, slots = (rows >= 0).nonzero(as_tuple=True)
+        ends = cubes[start:start + CELLS_PER_BLOCK][owners[:, None], edges[rows[owners, slots].long()]]
+        pair_keys.append(ends.amin(1) * n + ends.amax(1))
+        del rows, owners, slots, ends
+    del cubes, case_ids
+    pair_keys = torch.cat(pair_keys)
+    unique, faces = unique_values(pair_keys)
+    del pair_keys
     a, b = unique // n, unique % n
 
     def positions(indices):
@@ -55,6 +67,27 @@ def get_mesh(sparse_sdf, keys, cubes, case_ids, voxel_size):
     return vertices / (voxel_size - 1) - 0.5, faces.reshape(-1, 3)
 
 
+def _sorted_samples(keys, valid, slab):
+    """keys[valid] sorted, and where each came from. With the tokens in rising x patch (`slab`, as the voxelizer makes
+    them) the samples of a run of tokens in the same x patch lie in an x slab of their own, so the slabs are sorted a
+    few at a time: the same result as one sort of all (the keys are distinct), without its temporary tables."""
+    keys = keys[valid]
+    if len(slab) < 2 or not bool((slab[1:] >= slab[:-1]).all()):
+        return keys.sort()
+    ends = valid.sum(1).cumsum(0)
+    firsts = torch.nonzero(slab[1:] != slab[:-1]).flatten() + 1
+    bounds = [0, *ends[firsts - 1].tolist(), len(keys)]
+    sorted_keys, order = torch.empty_like(keys), torch.empty_like(keys)
+    start = 0
+    for stop in bounds[1:]:
+        if stop - start < SAMPLES_PER_SORT and stop != len(keys):
+            continue
+        sorted_keys[start:stop], part = keys[start:stop].sort()
+        order[start:stop] = part + start
+        start = stop
+    return sorted_keys, order
+
+
 def sparse_mc_infer(latent_sdf, latent_index, voxel_size, patch_size, mc_threshold):
     if len(latent_index) == 0:
         raise ValueError("The sparse SDF is empty.")
@@ -64,19 +97,19 @@ def sparse_mc_infer(latent_sdf, latent_index, voxel_size, patch_size, mc_thresho
     strides = (voxel_size**2, voxel_size, 1)
     base = sum(origins[:, axis] * stride for axis, stride in enumerate(strides))
     delta = sum(offset * stride for offset, stride in zip(offsets, strides))
-    keys = base[:, None] + delta
-    valid = torch.ones_like(keys, dtype=torch.bool)
+    valid = torch.ones((len(origins), len(delta)), dtype=torch.bool, device=latent_sdf.device)
     for axis, offset in enumerate(offsets):
         coord = origins[:, axis, None] + offset
         valid &= (coord >= 0) & (coord < voxel_size - 1)
-    keys, order = keys[valid].sort()
+        del coord
+    keys, order = _sorted_samples(base[:, None] + delta, valid, latent_index[:, 0])
+    del base
     if not len(keys):
         raise ValueError("No SDF samples fall inside the voxel grid.")
     sdf = latent_sdf.reshape_as(valid)[valid][order] - mc_threshold
-    del valid, coord, order
-    cubes, case_ids = surface_cells(keys, sdf, voxel_size)
-    vertices, faces = get_mesh(sdf, keys, cubes, case_ids, voxel_size)
-    del cubes, case_ids, sdf, keys
+    del valid, order, latent_sdf         # (the caller may hand over its only reference to latent_sdf)
+    vertices, faces = get_mesh(sdf, keys, voxel_size)
+    del sdf, keys
     try:
         faces = fill_holes_torch(vertices, faces)
     except RuntimeError as error:

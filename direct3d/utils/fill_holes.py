@@ -1,37 +1,56 @@
 import numpy as np
 import torch
 
+from .unique import unique as unique_values
+
+
+SIDES = ((0, 1), (1, 2), (2, 0))
+
+
+def _edges(faces, index):
+    """The directed edges `index` of the faces' edge list (every face's side [0, 1], then [1, 2], then [2, 0]) [K, 2],
+    made from the faces where they are needed: the whole list is never held."""
+    face, side = index % len(faces), index // len(faces)
+    starts, ends = faces.new_tensor([a for a, _ in SIDES]), faces.new_tensor([b for _, b in SIDES])
+    return torch.stack((faces[face, starts[side]], faces[face, ends[side]]), dim=1)
+
 
 def _group_edges(faces, num_vertices):
-    # Keep directed edges for the boundary winding, group their undirected keys.
-    edges = torch.cat((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]))
-    keys = edges.amin(1) * num_vertices + edges.amax(1)
-    unique, inverse, counts = torch.unique(keys, return_inverse=True, return_counts=True)
-    first = torch.full_like(unique, len(edges))
-    first.scatter_reduce_(0, inverse, torch.arange(len(edges), device=faces.device), reduce="amin")
-    return edges, unique, counts, first
+    # Group the undirected keys of the directed edges (in _edges' order; the winding is read there).
+    count = len(faces)
+    keys = torch.empty(3 * count, dtype=faces.dtype, device=faces.device)
+    for side, (a, b) in enumerate(SIDES):
+        keys[side * count:(side + 1) * count] = (torch.minimum(faces[:, a], faces[:, b]) * num_vertices
+                                                 + torch.maximum(faces[:, a], faces[:, b]))
+    unique, inverse, counts = unique_values(keys, return_counts=True)
+    del keys
+    first = torch.full_like(unique, 3 * count)
+    first.scatter_reduce_(0, inverse, torch.arange(3 * count, device=faces.device), reduce="amin")
+    return unique, counts, first
 
 
 def fill_holes_torch(vertices, faces):
     num_vertices = len(vertices)
-    edges, unique, counts, first = _group_edges(faces, num_vertices)
+    unique, counts, first = _group_edges(faces, num_vertices)
     face_ids = first[counts == 1] % len(faces)
     ids, number = torch.unique(face_ids, return_counts=True)
     keep = torch.ones(len(faces), device=faces.device, dtype=torch.bool)
     keep[ids[number == 2]] = False
     # Edges were concatenated by side, so the owning face is the index modulo face count.
     keep[first[counts > 2] % len(faces)] = False
+    del face_ids, ids, number
     if not keep.all():
         faces = faces[keep]
         if not len(faces):
             return faces
-        edges, unique, counts, first = _group_edges(faces, num_vertices)
+        del unique, counts, first, keep         # (the regrouping's own tables take their place)
+        unique, counts, first = _group_edges(faces, num_vertices)
 
     boundary = first[counts == 1]
     if not len(boundary):
         return faces
     _, inverse, counts = torch.unique(boundary % len(faces), return_inverse=True, return_counts=True)
-    boundary_edges = edges[boundary[counts[inverse] < 3]][:, [1, 0]]
+    boundary_edges = _edges(faces, boundary[counts[inverse] < 3])[:, [1, 0]]
     if not len(boundary_edges):
         return faces
     unique_edges = torch.stack((unique // num_vertices, unique % num_vertices), dim=1)
