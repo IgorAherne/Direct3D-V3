@@ -16,7 +16,10 @@ def sample_x0(
     resolution: int | None = None,
     clamp_range: tuple[float, float] = (-1.0, 1.0),
     on_sampling_step=None,
+    unguided_forward: bool = True,
 ):
+    """`unguided_forward=False`: a step outside cfg_interval, where the guidance scale is 1, takes the conditional
+    forward alone; the unconditional one adds only rounding there (upstream runs it: the default)."""
     clamp_min, clamp_max = clamp_range
     if not clamp_min <= clamp_max:
         raise ValueError("clamp_range requires a lower bound less than or equal to its upper bound.")
@@ -31,6 +34,8 @@ def sample_x0(
     layout = [slice(0, len(latents_index))]
     uncond = torch.zeros_like(cond) if guidance_scale > 1 else None
     timesteps = torch.linspace(0.0, 1.0, steps + 1, device=device)
+    low, high = cfg_interval
+    guided = None if unguided_forward else ((timesteps[:-1] < high) & ((low == 0) | (timesteps[:-1] > low))).tolist()
     desc = "Diffusion sampling"
     if resolution is not None:
         desc = f"Sampling {resolution}³"
@@ -39,9 +44,8 @@ def sample_x0(
         t_next = timesteps[i + 1]
         timestep = t.reshape(1).to(latents.dtype)
         x_cond = model(latents, latents_index, layout, timestep, cond)
-        if uncond is not None:
+        if uncond is not None and (guided is None or guided[i]):
             x_uncond = model(latents, latents_index, layout, timestep, uncond)
-            low, high = cfg_interval
             interval_mask = (t < high) & ((low == 0) | (t > low))
             cfg_scale_interval = torch.where(interval_mask, guidance_scale, 1.0)
             output = x_uncond + cfg_scale_interval * (x_cond - x_uncond)
